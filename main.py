@@ -1,4 +1,5 @@
 import os
+import re
 import html
 import time
 import sqlite3
@@ -28,6 +29,10 @@ SESSION_NAME = "antidelete_session"
 SESSION_STRING = os.getenv("SESSION_STRING", "")
 LOG_CHANNEL_ID = int(os.getenv("LOG_CHANNEL_ID", "0"))
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+# Media arxivi: yopiq kanal (bot admin bo'lishi kerak). Berilmasa media diskda saqlanadi.
+ARCHIVE_CHANNEL_ID = int(os.getenv("ARCHIVE_CHANNEL_ID", "0"))
+MAX_MEDIA_BYTES = 50 * 1024 * 1024  # Bot API orqali yuborish chegarasi
+MAX_DISK_BYTES = 1024 * 1024 * 1024  # diskda qolgan media uchun umumiy chegara
 BOT_API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TASHKENT_TZ = ZoneInfo("Asia/Tashkent")
 
@@ -36,6 +41,8 @@ CACHE_DIR = os.getenv(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "antidelete_cache"),
 )
 os.makedirs(CACHE_DIR, exist_ok=True)
+MEDIA_DIR = os.path.join(CACHE_DIR, "media")
+os.makedirs(MEDIA_DIR, exist_ok=True)
 CACHE_DB_FILE = os.path.join(CACHE_DIR, "message_cache.db")
 
 # Render kabi vaqtinchalik disk muhitida fayl sessiyasi har deploy'da yo'qoladi,
@@ -61,11 +68,14 @@ db_conn.execute(
     )
     """
 )
+if "archive_file_id" not in [c[1] for c in db_conn.execute("PRAGMA table_info(messages)")]:
+    db_conn.execute("ALTER TABLE messages ADD COLUMN archive_file_id TEXT")
 db_conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_msg_private ON messages (msg_id, is_private)")
 db_conn.commit()
 
 
-def cache_message_row(chat_id, msg_id, sender_id, text, media_path, media_kind, is_private, date):
+def cache_message_row(chat_id, msg_id, sender_id, text, media_path, media_kind, is_private, date,
+                      archive_file_id=None):
     """Diskdagi SQLite bazaga yozadi - RAM'ga qaramaydi va vaqt/miqdor bo'yicha
     chegaralanmagan (cheksiz) saqlaydi. Konteyner butunlay qayta qurilganda
     (masalan Render'da yangi deploy) diskning o'zi ham tozalanadi - bu holatda
@@ -73,11 +83,11 @@ def cache_message_row(chat_id, msg_id, sender_id, text, media_path, media_kind, 
     oldini olish mumkin."""
     db_conn.execute(
         "INSERT OR REPLACE INTO messages "
-        "(chat_id, msg_id, sender_id, text, media_path, media_kind, is_private, date, cached_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "(chat_id, msg_id, sender_id, text, media_path, media_kind, is_private, date, cached_at, archive_file_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             chat_id, msg_id, sender_id, text, media_path, media_kind, int(bool(is_private)),
-            date.isoformat() if date else None, time.time(),
+            date.isoformat() if date else None, time.time(), archive_file_id,
         ),
     )
     db_conn.commit()
@@ -162,7 +172,71 @@ def message_kind_emoji(message):
     return MEDIA_KIND_EMOJI.get(message_media_kind(message), "💬")
 
 
-def send_log_message(caption, media_path=None, media_kind=None):
+def bot_api_request(method, data, files=None, timeout=60):
+    """Bot API so'rovi. Bloklovchi - faqat asyncio.to_thread orqali chaqiriladi.
+    Muvaffaqiyatli bo'lsa 'result'ni, aks holda None qaytaradi."""
+    for _ in range(3):
+        try:
+            if files:
+                for f in files.values():
+                    f.seek(0)
+            resp = requests.post(f"{BOT_API_URL}/{method}", data=data, files=files, timeout=timeout)
+            if resp.status_code == 429:
+                wait = resp.json().get("parameters", {}).get("retry_after", 5)
+                print(f"Bot API {method}: limit, {wait} soniya kutilmoqda...")
+                time.sleep(wait + 1)
+                continue
+            if not resp.ok:
+                print(f"Bot API {method} xatolik: {resp.status_code} {resp.text}")
+                return None
+            return resp.json().get("result")
+        except Exception as e:
+            # Xato matnida BOT_TOKEN bo'lgan URL chiqib qolmasligi uchun
+            print(f"Bot API {method} so'rovida xatolik: {str(e).replace(BOT_TOKEN, '***')}")
+            return None
+    return None
+
+
+def bot_api_send_media(chat_id, media_kind, caption, path=None, file_id=None):
+    """Faylni diskdan (path) yoki Telegramdagi nusxadan (file_id) yuboradi."""
+    method, field = BOT_API_METHOD_BY_KIND.get(media_kind, ("sendDocument", "document"))
+    data = {"chat_id": chat_id}
+    # Stiker va aylana video izoh qabul qilmaydi; uzun izoh alohida yuboriladi
+    inline = method not in ("sendSticker", "sendVideoNote") and len(caption) <= 1024
+    if inline:
+        data.update(caption=caption, parse_mode="HTML")
+    if file_id:
+        data[field] = file_id
+        result = bot_api_request(method, data)
+    else:
+        with open(path, "rb") as f:
+            result = bot_api_request(method, data, files={field: f})
+    if result and not inline:
+        bot_api_send_message(caption, chat_id)
+    return result
+
+
+def sent_file_info(result):
+    """Bot API javobidan (file_id, turi) - Telegram turni o'zgartirishi mumkin."""
+    for kind in ("video_note", "voice", "sticker", "video", "photo", "animation", "audio", "document"):
+        value = result.get(kind)
+        if value:
+            if kind == "photo":
+                value = value[-1]
+            if kind in ("animation", "audio"):
+                kind = "document"
+            return value["file_id"], kind
+    return None, None
+
+
+def remove_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def send_log_message(caption, media_path=None, media_kind=None, file_id=None):
     """LOG_CHANNEL_ID'ga Bot API orqali yuboradi (Telethon/MTProto orqali emas) -
     shunda tg://user?id= mention'lari yuboruvchining maxfiylik sozlamasidan
     qat'iy nazar har doim bosiladigan bo'lib qoladi. Botni kanalga admin
@@ -170,48 +244,28 @@ def send_log_message(caption, media_path=None, media_kind=None):
     if not BOT_TOKEN or not LOG_CHANNEL_ID:
         return
     try:
-        if media_path and os.path.exists(media_path):
-            method, field = BOT_API_METHOD_BY_KIND.get(media_kind, ("sendDocument", "document"))
-            with open(media_path, "rb") as f:
-                if method == "sendSticker":
-                    resp = requests.post(
-                        f"{BOT_API_URL}/sendSticker",
-                        data={"chat_id": LOG_CHANNEL_ID},
-                        files={"sticker": f},
-                        timeout=60,
-                    )
-                else:
-                    resp = requests.post(
-                        f"{BOT_API_URL}/{method}",
-                        data={"chat_id": LOG_CHANNEL_ID, "caption": caption, "parse_mode": "HTML"},
-                        files={field: f},
-                        timeout=60,
-                    )
-            if not resp.ok:
-                print(f"Bot API {method} xatolik: {resp.status_code} {resp.text}")
-            if method == "sendSticker":
+        if file_id:
+            if not bot_api_send_media(LOG_CHANNEL_ID, media_kind, caption, file_id=file_id):
                 bot_api_send_message(caption)
-            try:
-                os.remove(media_path)
-            except Exception:
-                pass
+        elif media_path and os.path.exists(media_path):
+            if bot_api_send_media(LOG_CHANNEL_ID, media_kind, caption, path=media_path):
+                remove_file(media_path)
+            else:
+                bot_api_send_message(caption)
         else:
             bot_api_send_message(caption)
     except Exception as e:
         print(f"Bot API'ga yuborishda xatolik: {e}")
 
 
-def bot_api_send_message(text):
-    try:
-        resp = requests.post(
-            f"{BOT_API_URL}/sendMessage",
-            data={"chat_id": LOG_CHANNEL_ID, "text": text, "parse_mode": "HTML"},
-            timeout=15,
-        )
-        if not resp.ok:
-            print(f"Bot API sendMessage xatolik: {resp.status_code} {resp.text}")
-    except Exception as e:
-        print(f"Bot API sendMessage so'rovida xatolik: {e}")
+def bot_api_send_message(text, chat_id=None):
+    if len(text) > 4096:
+        # HTML teglarini yarmidan kesmaslik uchun oddiy matn qilib yuboramiz
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        data = {"chat_id": chat_id or LOG_CHANNEL_ID, "text": plain[:4096]}
+    else:
+        data = {"chat_id": chat_id or LOG_CHANNEL_ID, "text": text, "parse_mode": "HTML"}
+    bot_api_request("sendMessage", data, timeout=15)
 
 
 async def download_to_disk(message):
@@ -230,7 +284,7 @@ async def download_to_disk(message):
         else:
             ext = "bin"
 
-        file_path = os.path.join(CACHE_DIR, f"{message.chat_id}_{message.id}_{int(time.time())}.{ext}")
+        file_path = os.path.join(MEDIA_DIR, f"{message.chat_id}_{message.id}_{int(time.time())}.{ext}")
         saved_path = await client.download_media(message, file=file_path)
         return saved_path
     except Exception as e:
@@ -238,24 +292,102 @@ async def download_to_disk(message):
         return None
 
 
+# Hali yuklanayotgan media: msg_id -> Future (shaxsiy xabar id'lari akkaunt bo'yicha yagona)
+pending_media = {}
+
+
+def trim_media_dir():
+    """Arxivga chiqmay diskda qolgan fayllar chegaradan oshsa, eng eskisini o'chiradi."""
+    try:
+        files = sorted(os.scandir(MEDIA_DIR), key=lambda f: f.stat().st_mtime)
+        total = sum(f.stat().st_size for f in files)
+        for f in files:
+            if total <= MAX_DISK_BYTES:
+                break
+            total -= f.stat().st_size
+            remove_file(f.path)
+    except OSError as e:
+        print(f"Keshni tozalashda xatolik: {e}")
+
+
+async def store_media(event):
+    """Media'ni arxiv kanaliga joylaydi va diskdan o'chiradi.
+    Arxiv ishlamasa fayl diskda qoladi."""
+    message = event.message
+    size = message.file.size if message.file else None
+    if size and size > MAX_MEDIA_BYTES:
+        return
+    if not event.out:
+        sender = await event.get_sender()
+        if getattr(sender, "bot", False):
+            return
+
+    path = await download_to_disk(message)
+    if not path:
+        return
+    kind = message_media_kind(message)
+    file_id = None
+    if ARCHIVE_CHANNEL_ID and BOT_TOKEN:
+        try:
+            note = f"#arxiv chat={event.chat_id} msg={event.id} from={event.sender_id}"
+            result = await asyncio.to_thread(
+                bot_api_send_media, ARCHIVE_CHANNEL_ID, kind, note, path
+            )
+            if result:
+                file_id, sent_kind = sent_file_info(result)
+                if file_id:
+                    kind = sent_kind
+                    remove_file(path)
+                    path = None
+        except Exception as e:
+            print(f"Arxivga yuklashda xatolik: {e}")
+
+    db_conn.execute(
+        "UPDATE messages SET media_path = ?, media_kind = ?, archive_file_id = ? "
+        "WHERE chat_id = ? AND msg_id = ?",
+        (path, kind, file_id, event.chat_id, event.id),
+    )
+    db_conn.commit()
+    if path:
+        trim_media_dir()
+
+
 @client.on(events.NewMessage())
 async def cache_messages(event):
-    """Shaxsiy va guruh xabarlarini bazaga keshlaydi - anti-delete cheksiz
-    muddatga ishlashi uchun (disk to'lguncha)."""
-    media_path = None
-    if event.media and is_media_message(event.message):
-        media_path = await download_to_disk(event.message)
+    """Faqat shaxsiy xabarlarni keshlaydi: o'chirish/tahrirlash haqida faqat
+    shaxsiy chatlar bo'yicha xabar beriladi."""
+    if not event.is_private:
+        return
+    has_media = bool(event.media) and is_media_message(event.message)
 
+    # Matn darhol yoziladi - media yuklanguncha o'chirilsa ham yo'qolmaydi
     cache_message_row(
         chat_id=event.chat_id,
         msg_id=event.id,
         sender_id=event.sender_id,
         text=event.raw_text,
-        media_path=media_path,
+        media_path=None,
         media_kind=message_media_kind(event.message) if event.media else None,
-        is_private=event.is_private,
+        is_private=True,
         date=event.date,
     )
+    if not has_media:
+        return
+
+    done = asyncio.get_running_loop().create_future()
+    pending_media[event.id] = done
+    try:
+        await store_media(event)
+    finally:
+        pending_media.pop(event.id, None)
+        if not done.done():
+            done.set_result(None)
+
+
+async def wait_for_media(msg_id):
+    future = pending_media.get(msg_id)
+    if future:
+        await asyncio.wait([future], timeout=180)
 
 
 @client.on(events.MessageDeleted())
@@ -263,6 +395,8 @@ async def on_message_deleted(event):
     if not LOG_CHANNEL_ID:
         return
     for msg_id in event.deleted_ids:
+        if event.chat_id is None:
+            await wait_for_media(msg_id)
         data = pop_cached_message(msg_id, event.chat_id)
         if not data or not data.get("is_private"):
             continue
@@ -287,13 +421,17 @@ async def on_message_deleted(event):
             f"Vaqt: {data['date'].astimezone(TASHKENT_TZ).strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"Matn: {html.escape(data['text']) if data['text'] else '(matn yoq)'}"
         )
-        send_log_message(caption, data["media_path"], data.get("media_kind"))
+        await asyncio.to_thread(
+            send_log_message, caption, data["media_path"], data.get("media_kind"),
+            data.get("archive_file_id"),
+        )
 
 
 @client.on(events.MessageEdited())
 async def on_message_edited(event):
-    if not LOG_CHANNEL_ID:
+    if not LOG_CHANNEL_ID or not event.is_private:
         return
+    await wait_for_media(event.id)
     old = get_cached_row(event.chat_id, event.id)
     new_text = event.raw_text or ""
     old_text = old["text"] if old else None
@@ -307,9 +445,10 @@ async def on_message_edited(event):
         media_kind=old["media_kind"] if old else (message_media_kind(event.message) if event.media else None),
         is_private=event.is_private,
         date=old["date"] if old and old.get("date") else event.date,
+        archive_file_id=old["archive_file_id"] if old else None,
     )
 
-    if not event.is_private or not old_text or old_text == new_text:
+    if not old_text or old_text == new_text:
         return
 
     sender_id = event.sender_id
@@ -334,7 +473,7 @@ async def on_message_edited(event):
         f"Eski matn: {html.escape(old_text)}\n"
         f"Yangi matn: {html.escape(new_text) if new_text else '(matn yoq)'}"
     )
-    send_log_message(caption)
+    await asyncio.to_thread(send_log_message, caption)
 
 
 # Media reply orqali saqlash - shaxsiy chat, guruh va kanallarda ishlaydi
@@ -373,7 +512,7 @@ async def save_media_via_reply(event):
         if not media_path:
             print("Reply media: yuklab bolmadi (bo'sh)")
             return
-        send_log_message(caption, media_path, message_media_kind(reply))
+        await asyncio.to_thread(send_log_message, caption, media_path, message_media_kind(reply))
     except Exception as e:
         print(f"Reply orqali media saqlashda xatolik: {e}")
 
@@ -1229,7 +1368,7 @@ async def scan_fake_accounts(event):
         lines.append(f"... va yana {len(suspicious) - 50} ta (to'liq ro'yxat .kickfake bilan chiqariladi)")
 
     caption = "\n".join(lines)
-    send_log_message(caption)
+    await asyncio.to_thread(send_log_message, caption)
 
     await event.edit(
         f"✅ Skanerlash tugadi.\nJami a'zo: {total}\nShubhali (nakrutka) topildi: {len(suspicious)}\n\n"
@@ -1287,12 +1426,61 @@ def run_fake_server():
     fake_server.run(host="0.0.0.0", port=port)
 
 
+# ---- Nazoratchi: bot qotib qolsa o'zini tiklaydi ----
+SILENCE_RECONNECT = 15 * 60  # shuncha vaqt yangilik kelmasa qayta ulanadi
+SILENCE_RESTART = 45 * 60  # qayta ulanish ham yordam bermasa jarayon qayta ishga tushadi
+LOOP_STALL_RESTART = 15 * 60  # asyncio loop butunlay bloklanib qolsa
+
+last_update = time.monotonic()
+last_tick = time.monotonic()
+
+
+@client.on(events.Raw())
+async def mark_update(_update):
+    global last_update
+    last_update = time.monotonic()
+
+
+def restart_process(reason):
+    print(f"Nazoratchi: {reason} - qayta ishga tushirilmoqda.", flush=True)
+    os._exit(1)  # Render yiqilgan xizmatni o'zi qayta ko'taradi
+
+
+def watch_loop():
+    """Alohida oqimda: asyncio loop javob bermay qolsa jarayonni to'xtatadi."""
+    while True:
+        time.sleep(60)
+        if time.monotonic() - last_tick > LOOP_STALL_RESTART:
+            restart_process("asosiy sikl qotib qoldi")
+
+
+async def watch_updates():
+    global last_tick
+    last_reconnect = time.monotonic()
+    while True:
+        await asyncio.sleep(60)
+        now = last_tick = time.monotonic()
+        silence = now - last_update
+        if silence > SILENCE_RESTART:
+            restart_process("uzoq vaqt yangilik kelmadi")
+        if silence > SILENCE_RECONNECT and now - last_reconnect > SILENCE_RECONNECT:
+            last_reconnect = now
+            print(f"Nazoratchi: {int(silence // 60)} daqiqa yangilik yo'q, qayta ulanaman.")
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=60)
+            except Exception as e:
+                print(f"Nazoratchi: uzishda xatolik: {e}")
+
+
 async def main():
     threading.Thread(target=run_fake_server, daemon=True).start()
+    threading.Thread(target=watch_loop, daemon=True).start()
+    watchdog = asyncio.create_task(watch_updates())  # havola saqlanishi kerak
     while True:
         try:
             await client.start()
             print("Userbot ishga tushdi.")
+            await client.catch_up()
             await client.run_until_disconnected()
         except Exception as e:
             print(f"Telegram ulanishida xatolik: {e}")
